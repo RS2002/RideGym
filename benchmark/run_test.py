@@ -63,6 +63,7 @@ from benchmark.evaluate import (
     MethodFactory,
     BASELINE_FACTORIES,
     RL_METHODS,
+    infer_rl_method as _infer_rl_method,
     load_rl_dispatch,
     evaluate,
 )
@@ -91,22 +92,6 @@ def _window_path(splits_dir: str, window: int) -> str:
             f"in {splits_dir!r}."
         )
     return path
-
-
-def _infer_rl_method(ckpt_path: str) -> Optional[str]:
-    """Guess the RL method from a checkpoint path via its filename prefix.
-
-    Trainers save checkpoints as ``<method>_ep<N>.pt`` (e.g. ``iddqn_ep500.pt``,
-    ``bmgq_ep500.pt``, ``mfddqn_ep500.pt``), so the leading token before the
-    first underscore identifies the method. Returns ``None`` if no known method
-    name is found, leaving the caller to fall back to its default / explicit
-    choice.
-    """
-    base = os.path.basename(ckpt_path).lower()
-    for name in RL_METHODS:
-        if base.startswith(name):
-            return name
-    return None
 
 
 def _infer_run_dir(ckpt_path: str) -> str:
@@ -253,7 +238,7 @@ def run_test(
         Training run dir (``config.json``) for ``rl_ckpt``. ``None`` -> inferred
         by walking up from the checkpoint.
     rl_method:
-        RL family for ``rl_ckpt`` (``"iddqn"`` | ``"bmgq"`` | ``"mfddqn"``).
+        RL family for ``rl_ckpt`` (see RL_METHODS).
         ``None`` -> inferred from the checkpoint filename prefix, defaulting to
         ``"iddqn"`` if that fails.
     rl_name:
@@ -314,7 +299,12 @@ def run_test(
                 f"unknown rl method {method!r} for {ckpt!r}; "
                 f"choose from {list(RL_METHODS)}"
             )
-        run_dir = spec["run_dir"] or _infer_run_dir(ckpt)
+        run_dir = spec["run_dir"]
+        if not run_dir:
+            if isinstance(RL_METHODS[method], str):
+                run_dir = os.path.dirname(os.path.abspath(ckpt))
+            else:
+                run_dir = _infer_run_dir(ckpt)
         # Resolve a unique display name so multiple checkpoints of the same
         # family (e.g. two iddqn runs) don't overwrite each other in the table.
         name = _unique_name(spec["name"] or method, set(methods))

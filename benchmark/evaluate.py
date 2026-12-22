@@ -138,16 +138,21 @@ class TestSet:
         return dataclasses.replace(base_cfg, **changes)
 
 
-# Registry of trainable RL methods: name -> (module, TrainConfig class,
-# Trainer class). Every trainer shares the same shape -- a config dataclass with
-# a ``benchmark`` field, a ``_GreedyActorDispatch(actor, network)`` adapter, and
-# an agent whose ``online`` net loads from the checkpoint's ``"online"`` key --
-# so one loader handles them all; only the import targets differ.
-RL_METHODS: Dict[str, tuple] = {
+# Trainer triples restore online Q networks from a run config. Module names
+# point to a lazy load_dispatch function for self-contained policy checkpoints.
+RL_METHODS = {
+    "kfpo": "kfpo.dispatch",
+    "triple_bert": "triple_bert.dispatch",
     "iddqn": ("iddqn.train_iddqn", "TrainConfig", "IDDQNTrainer"),
     "bmgq": ("bmgq.train_bmgq", "BMGTrainConfig", "BMGQTrainer"),
     "mfddqn": ("mfddqn.train_mfddqn", "MFTrainConfig", "MFDDQNTrainer"),
 }
+
+
+def infer_rl_method(checkpoint: str) -> Optional[str]:
+    """Infer a registered family from the checkpoint filename."""
+    base = os.path.basename(checkpoint).lower()
+    return next((name for name in RL_METHODS if base.startswith(name)), None)
 
 
 def load_rl_dispatch(
@@ -156,17 +161,10 @@ def load_rl_dispatch(
     device: Optional[str] = None,
     method: str = "iddqn",
 ) -> MethodFactory:
-    """Return a method factory that loads a trained RL checkpoint.
+    """Return a greedy method factory for any registered learning baseline.
 
-    The returned factory rebuilds the trainer's actor (network + feature
-    encoder) from the run's ``config.json`` and the given checkpoint, then wraps
-    it as a greedy dispatcher exposing ``act(observations)`` -- exactly the
-    object the trainer uses for evaluation. Rebuilding via the trainer avoids
-    duplicating the (arch-dependent) network-construction logic.
-
-    Supports every method in :data:`RL_METHODS` (``iddqn``, ``bmgq``,
-    ``mfddqn``), which all share the same trainer shape; ``method`` selects
-    which trainer/config classes to import.
+    Two-stage checkpoints include architecture and preprocessing metadata.
+    Other agents use the training directory to reconstruct their trainer.
 
     Parameters
     ----------
@@ -190,18 +188,6 @@ def load_rl_dispatch(
         raise ValueError(
             f"unknown RL method {method!r}; choose from {list(RL_METHODS)}"
         )
-    mod_name, cfg_cls_name, trainer_cls_name = RL_METHODS[method]
-    mod = importlib.import_module(mod_name)
-    TrainConfig = getattr(mod, cfg_cls_name)
-    Trainer = getattr(mod, trainer_cls_name)
-    GreedyActorDispatch = getattr(mod, "_GreedyActorDispatch")
-
-    cfg_path = os.path.join(run_dir, "config.json")
-    if not os.path.exists(cfg_path):
-        raise FileNotFoundError(f"config.json not found in run dir: {run_dir!r}")
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        raw = json.load(f)
-
     # Resolve the checkpoint path (allow a path relative to the run dir).
     ckpt_path = checkpoint
     if not os.path.isabs(ckpt_path) and not os.path.exists(ckpt_path):
@@ -210,6 +196,18 @@ def load_rl_dispatch(
             ckpt_path = cand
     if not os.path.exists(ckpt_path):
         raise FileNotFoundError(f"checkpoint not found: {checkpoint!r}")
+
+    spec = RL_METHODS[method]
+    if isinstance(spec, str):
+        return importlib.import_module(spec).load_dispatch(ckpt_path, device or "cpu")
+
+    mod_name, cfg_cls_name, trainer_cls_name = spec
+    mod = importlib.import_module(mod_name)
+    TrainConfig = getattr(mod, cfg_cls_name)
+    Trainer = getattr(mod, trainer_cls_name)
+    GreedyActorDispatch = getattr(mod, "_GreedyActorDispatch")
+    with open(os.path.join(run_dir, "config.json"), encoding="utf-8") as f:
+        raw = json.load(f)
 
     # Rebuild the TrainConfig from the stored JSON. The benchmark sub-config is
     # rebuilt as a BenchmarkConfig; unknown keys are ignored defensively so a
@@ -380,7 +378,8 @@ def _build_cli_methods(args) -> Dict[str, MethodFactory]:
                 f"(got {spec!r})"
             )
         name, run_dir, ckpt = spec
-        methods[name] = load_rl_dispatch(run_dir, ckpt, device=args.device)
+        method = infer_rl_method(ckpt) or infer_rl_method(name) or "iddqn"
+        methods[name] = load_rl_dispatch(run_dir, ckpt, device=args.device, method=method)
     if not methods:
         raise SystemExit("no methods selected: pass --baselines and/or --rl.")
     return methods

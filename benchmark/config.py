@@ -297,7 +297,8 @@ def load_split_window_paths(splits_dir: str, split: str) -> List[str]:
             f"split {split!r} has no windows in {manifest_path!r}. "
             f"Available: {list(manifest.get(chr(39)+chr(115)+chr(112)+chr(108)+chr(105)+chr(116)+chr(115)+chr(39), {}).keys())}."
         )
-    return [os.path.join(splits_dir, e["file"]) for e in entries]
+    # Manifests generated on Windows may be evaluated on a POSIX host.
+    return [os.path.join(splits_dir, e["file"].replace("\\", "/")) for e in entries]
 
 
 def make_benchmark_env(

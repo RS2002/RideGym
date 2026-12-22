@@ -313,11 +313,11 @@ The example does not download data or create output files.
 
 This repository also contains the full **benchmark** we use to study learning-based order dispatching on a real New York City ride-pooling scenario. It provides:
 
-- **Three RL dispatch agents** — `iddqn` (Independent Double DQN with bipartite matching, supporting the MLP/Assignment-Net/CV-Net), `mfddqn` (Mean-Field DDQN), and `bmgq` (BMG-Q, a graph-attention mean-field variant).
+- **Five RL dispatch agents** — `iddqn` (Independent Double DQN with bipartite matching, supporting the MLP/Assignment-Net/CV-Net), `mfddqn` (Mean-Field DDQN), `bmgq` (BMG-Q, a graph-attention mean-field variant), `kfpo` (K-forward policy optimization), and `triple_bert` (Triple-BERT).
 - **Model-based baselines** — `random_radius`, `gale_shapley`, `nearest_distance`, `hungarian`.
 - **A fair evaluation harness** — every method runs through the same seeded episodes on the same held-out NYC test windows, so KPI differences reflect only the dispatch policy.
 
-> This repository bundles the `ride_gym/` environment source together with the benchmark code (`benchmark/`, `iddqn/`, `mfddqn/`, `bmgq/`), so the benchmark runs entirely from a clone with no separate install of the environment required. (The standalone `ride_gym` package is also published on PyPI for use outside this benchmark.)
+> This repository bundles the `ride_gym/` environment source together with the benchmark code (`benchmark/`, `iddqn/`, `mfddqn/`, `bmgq/`, `kfpo/`, `triple_bert/`), so the benchmark runs entirely from a clone with no separate install of the environment required. (The standalone `ride_gym` package is also published on PyPI for use outside this benchmark.)
 
 ## Repository layout
 
@@ -328,11 +328,19 @@ benchmark/           # evaluation harness: config, runner, baselines, run_test
 iddqn/               # IDDQN agent + trainer
 mfddqn/              # Mean-Field DDQN agent + trainer
 bmgq/                # BMG-Q agent + trainer
+kfpo/                # KFPO pair scorer and fleet scale controller
+triple_bert/         # Triple-BERT local pretraining and joint dispatch
 data/                # generated data lands here (git-ignored, not shipped)
 dataset/             # raw inputs you download (FHVHV parquet, taxi zones)
 ```
 
 ## Step A — Prepare the NYC data
+
+From the repository root, install the NYC preprocessing and learning dependencies.
+
+```bash
+python -m pip install '.[data]' 'torch>=2.5' 'scipy>=1.10' 'shapely>=2'
+```
 
 The scenario is built from public NYC TLC data. Download two raw inputs into `./dataset/`:
 
@@ -373,7 +381,9 @@ The train / val / test windows come from **disjoint day ranges**, so there is no
 
 ## Step B — Train the RL dispatch agents
 
-Each agent has its own trainer. Hyper-parameters and the scenario (drivers, horizon, splits, ...) live in that trainer's `TrainConfig`; run it as a module to train with the defaults:
+### IDDQN, Mean-Field DDQN and BMG-Q
+
+Run the trainer module to use its default hyperparameters and scenario.
 
 ```bash
 python -m iddqn.train_iddqn      # IDDQN
@@ -404,6 +414,61 @@ cfg = TrainConfig(
 train(cfg)                    # runs the full training loop
 ```
 
+### KFPO and Triple-BERT
+
+Both methods have two stages. Use a separate empty directory for each stage.
+Run from the repository root with the NYC files from Step A. Each command saves
+`config.json`, `train_log.csv`, `eval_log.csv`, `eval_details/` and `checkpoints/`.
+Pass `--config PATH` to use a copy of the method's JSON configuration.
+The default runs validate periodically. Add `--test` to evaluate the final
+weights on the configured test hours, or use Step C for a common panel.
+
+**KFPO** trains a vehicle–order scorer with clipped updates on K-forward returns.
+The default uses K = 0 (`ospo`), matching during collection, no entropy bonus,
+and an idle score equal to the idle probability minus the uniform action probability.
+The loss uses per-vehicle proposal probabilities. The second stage freezes the
+scorer and trains an attention-based controller that scales logits across the fleet.
+Use `k_strategy` in [kfpo/config.json](kfpo/config.json) to choose `ospo`,
+`fixed:K` (for example `fixed:30`), `random` or `grpo` (remaining episode).
+To use sampling, set `collect_mode` to `sample`, `dummy_price` to `prob`
+and `entropy_coef` to 0.05.
+
+```bash
+python -m kfpo.train --stage pretrain --run-dir kfpo/runs/scorer
+python -m kfpo.train --stage finetune --run-dir kfpo/runs/scale \
+    --checkpoint kfpo/runs/scorer/checkpoints/kfpo_stage1_final.pt
+```
+
+The default budgets are 50 and 25 rounds. A round collects four episodes,
+each followed by 30 optimizer steps. Override either budget with `--rounds N`.
+The default validation window starts at 18:00. Both stages can be evaluated
+independently. The scorer checkpoint is the default KFPO comparison below.
+
+**Triple-BERT** first learns local utilities with a matching-based double-Q target,
+squared L2-normalized keys, and map reconstruction and prediction. Fine-tuning
+transfers the encoders and adds a residual Actor-BERT and twin Critic-BERTs.
+Each order has six conditional keys from three service-delay levels and two
+detour levels. The actor uses Gaussian perturbations and maximum-weight matching.
+Both critics include every vehicle, including those choosing the private idle action.
+The benchmark runner binds the current route stops and road network to the dispatcher.
+Use `allow_idle=true` for training and evaluation.
+
+```bash
+python -m triple_bert.train --stage pretrain --run-dir triple_bert/runs/local
+python -m triple_bert.train --stage finetune --run-dir triple_bert/runs/joint \
+    --checkpoint triple_bert/runs/local/checkpoints/triple_bert_best.pt
+```
+
+An epoch is one episode. Defaults are 640 and 200 epochs, adjustable with
+`--epochs N` and `--seed S`. The first two fine-tuning episodes warm up the critics.
+Subsequent 60-step episodes give ten critic updates and one actor update.
+[triple_bert/config.json](triple_bert/config.json) selects six zero-based training
+window indices for fine-tuning, each repeated twice per cycle. Use an empty
+`finetune_windows` list to sample from the full training split. Adjust these indices
+and `eval_hours` when using a custom manifest. The default evaluation hours are
+09:00, 12:00 and 18:00. Each stage saves `triple_bert_best.pt` by mean validation
+reward and `triple_bert_final.pt` at the latest evaluation.
+
 ## Step C — Test & compare on held-out windows
 
 Use `benchmark.run_test` to evaluate any mix of model-based baselines and trained RL checkpoints on **specific** held-out NYC test windows. Every method runs through the same seeded episode on each window, so the comparison is apples-to-apples.
@@ -418,7 +483,7 @@ python -m benchmark.run_test \
     --splits-dir data/nyc/splits/test
 ```
 
-**Compare several trained RL checkpoints** (each is auto-named from its filename; the RL family — iddqn/mfddqn/bmgq — is inferred from the name):
+**Compare several trained RL checkpoints** (each is auto-named from its filename; the RL family is inferred from the checkpoint prefix):
 
 ```bash
 python -m benchmark.run_test \
@@ -426,9 +491,21 @@ python -m benchmark.run_test \
     --rl-ckpt iddqn/runs/<run>/checkpoints/iddqn_ep500.pt \
     --rl-ckpt mfddqn/runs/<run>/checkpoints/mfddqn_ep500.pt \
     --rl-ckpt bmgq/runs/<run>/checkpoints/bmgq_ep500.pt \
+    --rl KFPO kfpo/runs/scorer/checkpoints/kfpo_stage1_final.pt \
+    --rl Triple-BERT triple_bert/runs/joint/checkpoints/triple_bert_final.pt \
     --windows 2 10
 ```
 
+To compare only the two new methods with a distance baseline, use the checkpoints from Step B.
+
+```bash
+python -m benchmark.run_test --seed 42 --windows 2 10 \
+    --baselines nearest_distance \
+    --rl KFPO kfpo/runs/scorer/checkpoints/kfpo_stage1_final.pt \
+    --rl Triple-BERT triple_bert/runs/joint/checkpoints/triple_bert_final.pt
+```
+
+For the KFPO scale controller, use `kfpo/runs/scale/checkpoints/kfpo_final.pt`.
 Give a checkpoint an explicit display name with `--rl NAME CKPT` (repeatable), and dump per-method detailed records with `--out-dir results/test`. Run `python -m benchmark.run_test --help` for all options.
 
 # Citation
@@ -444,4 +521,3 @@ Give a checkpoint an explicit display name with `--rl NAME CKPT` (repeatable), a
       url={https://arxiv.org/abs/2607.10173}, 
 }
 ```
-

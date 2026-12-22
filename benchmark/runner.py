@@ -28,6 +28,8 @@ def run_episode(
     algorithm:
         A dispatch object exposing ``act(observations) -> {driver_id: action}``
         and, optionally, ``last_assignment_distances`` (logged each step).
+        A ``bind_env(env)`` hook may attach the road network and current routes
+        before reset. Policies must only use information at the decision time.
     algorithm_name:
         Name used for output directory and result labelling.
     cfg:
@@ -39,6 +41,8 @@ def run_episode(
     """
     cfg = cfg or BenchmarkConfig()
     env = make_benchmark_env(cfg)
+    if hasattr(algorithm, "bind_env"):
+        algorithm.bind_env(env)
     recorder = EpisodeRecorder(algorithm=algorithm_name, config=cfg.to_dict())
 
     # Timing contract: the reported model runtime spans from the FIRST reset()
