@@ -17,6 +17,7 @@ from benchmark.config import BenchmarkConfig, load_split_window_paths, make_benc
 from benchmark.runner import run_episode
 from benchmark.training import evaluation_config
 
+from .assignment import AssignmentInputs, AssignmentTripleBERT
 from .dispatch import Dispatcher, architecture, dispatch_actions, encoder_for
 from .learner import LATENT_STD, Learner, TrainConfig
 from .matching import gaussian_policy_scores, pretrain_scores, solve_matching
@@ -128,6 +129,8 @@ def save(path, learner, features, stage, epoch):
         "mean_rate": model.mean_rate,
         "training": asdict(learner.cfg),
     }
+    if isinstance(model, AssignmentTripleBERT):
+        blob["variant"] = "assignment_interpolated_half"
     temporary = path.with_suffix(".tmp")
     torch.save(blob, temporary)
     temporary.replace(path)
@@ -139,6 +142,11 @@ def train(args):
     cfg = TrainConfig(**data["training"])
     finetune = args.stage == "finetune"
     settings = data["run"]
+    assignment_path = getattr(args, "assignment_checkpoint", None)
+    if assignment_path:
+        if not finetune:
+            raise ValueError("--assignment-checkpoint is only valid with --stage finetune")
+        settings = {**settings, **data.get("assignment_run", {})}
     epochs = settings[args.stage + "_epochs"] if args.epochs is None else args.epochs
     seed = settings[args.stage + "_seed"] if args.seed is None else args.seed
     if min(epochs, settings["eval_every"], settings["threads"]) < 1 or seed < 0:
@@ -155,19 +163,28 @@ def train(args):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model_cfg = ModelConfig(**data["model"])
-    source = None
+    features = None
     if finetune:
         source = torch.load(args.checkpoint, weights_only=True, map_location="cpu")
         if source["stage"] != "pretrain":
             raise ValueError("Fine-tuning starts from a pretrain checkpoint")
         model_cfg = architecture(source)
-    model = TripleBERT(
-        model_cfg, finetune=finetune, gamma=cfg.gamma, reward_scale=cfg.global_reward_scale
-    )
-    features = None
-    if source is not None:
-        model.transfer_pretrained(source["model"])
         features = source["feature_config"]
+    if assignment_path:
+        model_cfg = replace(model_cfg, qk_dim=model_cfg.hidden)
+        assignment = torch.load(assignment_path, weights_only=True, map_location="cpu")
+        model = AssignmentTripleBERT(
+            model_cfg, assignment=assignment, gamma=cfg.gamma, reward_scale=cfg.global_reward_scale
+        )
+        model.transfer_map(source["model"])
+        features = dict(features, driver_sequence=AssignmentInputs.sequence_schema)
+    else:
+        model = TripleBERT(
+            model_cfg, finetune=finetune, gamma=cfg.gamma, reward_scale=cfg.global_reward_scale
+        )
+        if finetune:
+            model.transfer_pretrained(source["model"])
+    if finetune:
         torch.manual_seed(seed + 50000)
     learner = Learner(model.to(args.device), cfg, seed, finetune)
     windows = []
@@ -198,6 +215,7 @@ def train(args):
         "stage": args.stage,
         "device": args.device,
         "checkpoint": str(args.checkpoint) if args.checkpoint else None,
+        "assignment_checkpoint": str(assignment_path) if assignment_path else None,
     }
     (args.run_dir / "config.json").write_text(json.dumps(resolved, indent=2) + "\n")
     env = None
@@ -263,6 +281,11 @@ def main():
     parser.add_argument("--stage", choices=["pretrain", "finetune"], required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument(
+        "--assignment-checkpoint",
+        type=Path,
+        help="Initialize local utilities from Assignment-Net and the map from --checkpoint",
+    )
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--device", default="cpu")

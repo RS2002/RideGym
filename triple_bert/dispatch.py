@@ -4,6 +4,7 @@ from dataclasses import fields
 
 import torch
 
+from .assignment import AssignmentInputs, AssignmentTripleBERT
 from .features import Encoder
 from .matching import solve_matching
 from .model import ModelConfig, TripleBERT
@@ -20,7 +21,8 @@ def encoder_for(cfg, env, model, features):
     if not cfg.allow_idle:
         raise ValueError("Triple-BERT requires allow_idle=True for its private dummy actions")
     area = getattr(env.network, "bounds", cfg.area)
-    return Encoder(cfg, model.cfg, area, env.network, features)
+    encoder = AssignmentInputs if isinstance(model, AssignmentTripleBERT) else Encoder
+    return encoder(cfg, model.cfg, area, env.network, features)
 
 
 class Dispatcher:
@@ -41,7 +43,7 @@ class Dispatcher:
         inputs = state.tensors(self.device)
         if self.finetune:
             out = self.model.context(inputs)
-            scores = self.model.scores(out, out.mean)
+            scores = self.model.deployment_scores(out)
         else:
             scores = self.model.local_q(inputs)
         assignments = solve_matching(scores.cpu().numpy(), state.legal)
@@ -67,7 +69,13 @@ def load_dispatch(checkpoint, device):
     if blob["stage"] not in ("pretrain", "finetune"):
         raise ValueError("Unknown Triple-BERT stage")
     finetune = blob["stage"] == "finetune"
-    model = TripleBERT(architecture(blob), finetune=finetune)
+    variant = blob.get("variant", "standard")
+    if variant == "assignment_interpolated_half" and finetune:
+        model = AssignmentTripleBERT(architecture(blob))
+    elif variant == "standard":
+        model = TripleBERT(architecture(blob), finetune=finetune)
+    else:
+        raise ValueError(f"Unsupported Triple-BERT variant {variant!r} for {blob['stage']}")
     model.load_state_dict(blob["model"], strict=True)
     model.to(device).eval()
     features = blob["feature_config"]

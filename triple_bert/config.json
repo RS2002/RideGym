@@ -82,6 +82,13 @@
     "allow_idle": true,
     "seed": 0
   },
+  "assignment_run": {
+    "finetune_epochs": 12,
+    "eval_hours": [8, 12, 18],
+    "eval_seed": 0,
+    "eval_every": 6,
+    "threads": 1
+  },
   "run": {
     "pretrain_seed": 0,
     "finetune_seed": 1617,

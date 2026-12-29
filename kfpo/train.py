@@ -15,6 +15,7 @@ import torch
 from benchmark.config import BenchmarkConfig
 from benchmark.training import evaluation_config
 from iddqn.features import FeatureConfig
+from kfpo.dispatch import ROUTE_TEMPERATURES
 from kfpo.kfpo_agent import KFPOConfig
 from kfpo.kfpo_model import PairScorer
 from kfpo.train_kfpo import KFPOTrainer
@@ -62,6 +63,8 @@ def _typed(value: Any, hint: Any, label: str) -> Any:
         if type(value) is str:
             return value
     elif origin is tuple:
+        if len(args) == 2 and args[1] is Ellipsis and isinstance(value, (tuple, list)):
+            return tuple(_typed(v, args[0], label) for v in value)
         if isinstance(value, (list, tuple)) and len(value) == len(args):
             return tuple(
                 _typed(v, h, "%s[%d]" % (label, i)) for i, (v, h) in enumerate(zip(value, args))
@@ -235,7 +238,7 @@ def _path(value: str) -> Path:
     return (path if path.is_absolute() else GYM_ROOT / path).resolve()
 
 
-def _read_config(path: Path) -> Tuple[KFPOConfig, BenchmarkConfig, TrainingSettings]:
+def _read_config(path: Path) -> Dict[str, Any]:
     def unique(pairs: Any) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         for key, value in pairs:
@@ -246,7 +249,13 @@ def _read_config(path: Path) -> Tuple[KFPOConfig, BenchmarkConfig, TrainingSetti
 
     with path.open(encoding="utf-8") as stream:
         doc = json.load(stream, object_pairs_hook=unique)
-    if not isinstance(doc, dict) or set(doc) != {"kfpo", "benchmark", "training"}:
+    if not isinstance(doc, dict):
+        raise ValueError("config must be a JSON object")
+    return doc
+
+
+def _legacy_config(doc: Dict[str, Any]) -> Tuple[KFPOConfig, BenchmarkConfig, TrainingSettings]:
+    if set(doc) != {"kfpo", "benchmark", "training"}:
         raise ValueError("config must contain exactly kfpo, benchmark and training objects")
     cfg = _section(KFPOConfig, doc["kfpo"], "kfpo")
     if "steps_per_episode" not in doc["kfpo"]:
@@ -446,6 +455,31 @@ class ConfigTrainer(KFPOTrainer):
         return str(path)
 
 
+def _run_route(doc, args, run_dir):
+    from kfpo.train_route import RouteSettings, prepare, train
+
+    if set(doc) != {"route", "benchmark"}:
+        raise ValueError("Route config requires route and benchmark objects")
+    settings = _section(RouteSettings, doc["route"], "route")
+    bm = _section(BenchmarkConfig, doc["benchmark"], "benchmark")
+    if args.device not in (None, "cpu") or args.init_episodes is not None:
+        raise ValueError("Route training runs on CPU and reads the episode offset from the scorer")
+    if (args.stage == "finetune") != (args.checkpoint is not None):
+        raise ValueError("Supply --checkpoint only for fine-tuning, where it is required")
+    if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+        raise ValueError("--run-dir must be new or empty")
+    if args.checkpoint is not None:
+        args.checkpoint = _path(args.checkpoint)
+    cfg, parent = prepare(settings, bm, args)
+    _validate(cfg, bm, TrainingSettings())
+    if args.dry_run:
+        print(json.dumps({"route": asdict(settings), "benchmark": asdict(bm)}, indent=2))
+        return 0
+    os.chdir(str(GYM_ROOT))
+    train(settings, bm, cfg, parent, run_dir, args.test)
+    return 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
@@ -453,6 +487,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--checkpoint", help="Stage-1 online weights for a new fine-tuning run")
     parser.add_argument("--device", choices=("cpu", "cuda", "mps"))
+    parser.add_argument("--decoder", choices=tuple(ROUTE_TEMPERATURES), help="Route policy only")
+    parser.add_argument("--k-strategy", help="ospo, fixed:K, random or grpo")
+    parser.add_argument("--seed", type=int, help="Training seed")
     parser.add_argument("--rounds", type=int, help="Override the selected stage's round budget")
     parser.add_argument(
         "--init-episodes",
@@ -465,7 +502,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Validate and print settings without creating an environment or run",
     )
     parser.add_argument(
-        "--test", action="store_true", help="Evaluate the final policy on one test window"
+        "--test", action="store_true", help="Evaluate the final policy on the test split"
     )
     return parser
 
@@ -475,7 +512,16 @@ def main(argv: Optional[Any] = None) -> int:
     args = parser.parse_args(argv)
     try:
         config_path, run_dir = _path(args.config), _path(args.run_dir)
-        cfg, bm, settings = _read_config(config_path)
+        doc = _read_config(config_path)
+        if "route" in doc:
+            return _run_route(doc, args, run_dir)
+        if args.decoder is not None:
+            raise ValueError("--decoder requires --config kfpo/route.json")
+        cfg, bm, settings = _legacy_config(doc)
+        if args.k_strategy is not None:
+            cfg.k_strategy = args.k_strategy
+        if args.seed is not None:
+            cfg.seed = args.seed
         if args.device is not None:
             cfg.device = args.device
         _validate(cfg, bm, settings)

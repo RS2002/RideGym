@@ -152,6 +152,9 @@ class NormalizedQK(nn.Module):
     def normalized_keys(self, trips: Tensor) -> Tensor:
         return F.normalize(self.key(trips).square(), p=2, dim=-1)
 
+    def normalized_dummy(self, dummy: Tensor) -> Tensor:
+        return self.normalized_keys(dummy)
+
     def forward(self, vehicles: Tensor, trips: Tensor) -> Tensor:
         return self.query(vehicles) @ self.normalized_keys(trips).transpose(0, 1)
 
@@ -385,23 +388,30 @@ class TripleBERT(nn.Module):
             F.pad(state["orders"][:, 4:6], (0, 0, 0, 1)),
         )
 
-    def scores(self, out, z):
+    def _score_grid(self, out, z):
+        """Score each conditional key and the shared representation of private idle."""
         n, m = out.n_drivers, out.n_orders
         vehicles = out.residual[1 : n + 1]
         trips = out.residual[n + 2 : n + 2 + m]
         dummy = out.residual[n + 2 + m : n + 3 + m]
-        if not torch.is_grad_enabled() and not torch.count_nonzero(z):
-            return self._mask(self.qk(vehicles, torch.cat((trips, dummy))), out.legal)
         q = self.qk.query(vehicles)
-        dummy_score = q @ self.qk.normalized_keys(dummy).T
-        if not m:
-            return dummy_score
-        # Context enters the input of the existing nonlinear square/L2 key encoder.
+        dummy_score = q @ self.qk.normalized_dummy(dummy).T
         tokens = trips[None] + (self.bands @ z)[:, None]
         keys = self.qk.normalized_keys(tokens.flatten(0, 1))
-        full = q @ keys.T
+        return q @ keys.T, dummy_score
+
+    def scores(self, out, z):
+        if not torch.is_grad_enabled() and not torch.count_nonzero(z):
+            n, m = out.n_drivers, out.n_orders
+            vehicles = out.residual[1 : n + 1]
+            trips_with_idle = out.residual[n + 2 : n + 3 + m]
+            return self._mask(self.qk(vehicles, trips_with_idle), out.legal)
+        full, dummy_score = self._score_grid(out, z)
         real = full.gather(1, out.indices)
         return self._mask(torch.cat((real, dummy_score), dim=1), out.legal)
+
+    def deployment_scores(self, out):
+        return self.scores(out, out.mean)
 
     def tokens(self, out, action):
         pairs = all_matching_tokens(out, action)

@@ -13,8 +13,8 @@ trained RL checkpoints) on one or more *test sets*, and prints, per test set:
   construction / graph loading), as ``run_episode`` reports in
   ``summary["wall_time_seconds"]``.
 
-Fair-comparison guarantee (fully fixed randomness)
---------------------------------------------------
+Shared environment randomness
+-----------------------------
 Every method is evaluated on the SAME scenario by running each through
 ``run_episode``, which builds a fresh env and calls ``env.reset(seed=cfg.seed)``.
 ``env.reset(seed)`` reseeds BOTH the env RNG (driver initial positions) AND the
@@ -114,7 +114,7 @@ class TestSet:
         Human-readable label for this test set (used as the table title).
     seed:
         Master seed. ``env.reset(seed=...)`` threads it into the env RNG and the
-        order generator RNG, fixing ALL randomness.
+        order generator RNG. Sampling policies own separate action streams.
     split:
         NYC split to draw the window(s) from (``"train"``/``"val"``/``"test"``).
         ``None`` leaves the base config's split unchanged. Ignored for the
@@ -161,8 +161,9 @@ def load_rl_dispatch(
     device: Optional[str] = None,
     method: str = "iddqn",
 ) -> MethodFactory:
-    """Return a greedy method factory for any registered learning baseline.
+    """Build a deployment factory for a registered learning baseline.
 
+    Route checkpoints select their saved sampling or matching rule.
     Two-stage checkpoints include architecture and preprocessing metadata.
     Other agents use the training directory to reconstruct their trainer.
 

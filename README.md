@@ -328,7 +328,7 @@ benchmark/           # evaluation harness: config, runner, baselines, run_test
 iddqn/               # IDDQN agent + trainer
 mfddqn/              # Mean-Field DDQN agent + trainer
 bmgq/                # BMG-Q agent + trainer
-kfpo/                # KFPO pair scorer and fleet scale controller
+kfpo/                # OSPO and KFPO scoring, assignment, sampling and scale control
 triple_bert/         # Triple-BERT local pretraining and joint dispatch
 data/                # generated data lands here (git-ignored, not shipped)
 dataset/             # raw inputs you download (FHVHV parquet, taxi zones)
@@ -416,22 +416,75 @@ train(cfg)                    # runs the full training loop
 
 ### KFPO and Triple-BERT
 
-Both methods have two stages. Use a separate empty directory for each stage.
-Run from the repository root with the NYC files from Step A. Each command saves
-`config.json`, `train_log.csv`, `eval_log.csv`, `eval_details/` and `checkpoints/`.
-Pass `--config PATH` to use a copy of the method's JSON configuration.
-The default runs validate periodically. Add `--test` to evaluate the final
-weights on the configured test hours, or use Step C for a common panel.
+Run from the repository root with the NYC files from Step A. Use a new directory
+for each stage. Each run saves `config.json`, `train_log.csv`, `eval_log.csv` and
+`checkpoints/`. Add `--test` for a final evaluation on the configured test hours,
+or use Step C for a common set of windows.
 
-**KFPO** trains a vehicle–order scorer with clipped updates on K-forward returns.
-The default uses K = 0 (`ospo`), matching during collection, no entropy bonus,
-and an idle score equal to the idle probability minus the uniform action probability.
+#### Route-aware OSPO and KFPO
+
+Use [kfpo/route.json](kfpo/route.json) for the CPU route scorer. The two commands
+below keep the network, matching, optimizer and environment fixed. OSPO uses
+the current reward. KFPO adds up to K future rewards for each vehicle, discounted
+by 0.99 and truncated at episode end. Random K draws once per episode.
+
+```bash
+python -m kfpo.train --stage pretrain --config kfpo/route.json \
+    --k-strategy ospo --run-dir kfpo/runs/ospo
+python -m kfpo.train --stage pretrain --config kfpo/route.json \
+    --k-strategy random --run-dir kfpo/runs/random
+```
+
+The preset trains six episodes on zero-based window indices 1, 22, 28, 61,
+58 and 76 with 30 optimizer updates each. Adjust `train_windows` and `eval_hours`
+for custom manifests. Validation uses 08:00, 12:00 and 18:00. Use `--seed` for
+the training seed, `--rounds` for the episode count and `--k-strategy` for
+`ospo`, `fixed:5`, `fixed:30`, `random` or `grpo` (the remaining episode).
+The deployable checkpoint is `checkpoints/kfpo_route_final.pt`.
+
+| `--decoder` | Allocation | Default deployment temperature |
+|---|---|---:|
+| `logit` (default) | Maximize total raw score, equivalent to total log probability | 1 |
+| `probability` | Maximize total per-vehicle softmax probability | 1 |
+| `adaptive` | Scale each row by its share of the largest candidate count before probability matching | 1 |
+| `sample` | Independent categorical proposals with random priority for conflicts | 0.05 |
+| `sequential` | Random vehicle order, sampling from remaining legal orders | 0.01 |
+
+Each driver has a private idle action. The scorer uses current route insertion
+estimates and vehicle and order features. The clipped loss uses per-vehicle
+proposal ratios as a surrogate for matching. Accepted rewards are centered
+among drivers assigned an order at the same step. Lost proposals are excluded.
+A squared-error term with weight 2 calibrates the chosen real score relative
+to idle against observed immediate reward for every K.
+
+Scorer training uses temperature 1. The checkpoint preserves the decoder and
+deployment temperature. For example, train the sampling variant with
+`--decoder sample --k-strategy fixed:5`. For the optional fleet-wide temperature
+controller, keep the scorer's decoder, K strategy, seed and deployment temperature.
+This stage freezes the scorer. A shared positive scale preserves the logit
+matching optimum, so use a probability-based decoder for this experiment.
+
+```bash
+python -m kfpo.train --stage pretrain --config kfpo/route.json \
+    --decoder probability --k-strategy ospo --run-dir kfpo/runs/prob
+python -m kfpo.train --stage finetune --config kfpo/route.json \
+    --decoder probability --k-strategy ospo --run-dir kfpo/runs/prob-scale \
+    --checkpoint kfpo/runs/prob/checkpoints/kfpo_route_final.pt
+```
+
+#### Original KFPO configuration
+
+The original [kfpo/config.json](kfpo/config.json) remains the default when
+`--config` is omitted. Its scorer uses K = 0 (`ospo`), matching during collection,
+zero entropy bonus and an idle score equal to the idle probability minus the
+uniform action probability.
 The loss uses per-vehicle proposal probabilities. The second stage freezes the
 scorer and trains an attention-based controller that scales logits across the fleet.
 Use `k_strategy` in [kfpo/config.json](kfpo/config.json) to choose `ospo`,
 `fixed:K` (for example `fixed:30`), `random` or `grpo` (remaining episode).
-To use sampling, set `collect_mode` to `sample`, `dummy_price` to `prob`
-and `entropy_coef` to 0.05.
+To sample during training, set `collect_mode` to `sample`, `dummy_price` to `prob`
+and `entropy_coef` to 0.05. These legacy checkpoints use greedy matching at
+evaluation. Use the route preset for sampling at both training and evaluation.
 
 ```bash
 python -m kfpo.train --stage pretrain --run-dir kfpo/runs/scorer
@@ -442,9 +495,11 @@ python -m kfpo.train --stage finetune --run-dir kfpo/runs/scale \
 The default budgets are 50 and 25 rounds. A round collects four episodes,
 each followed by 30 optimizer steps. Override either budget with `--rounds N`.
 The default validation window starts at 18:00. Both stages can be evaluated
-independently. The scorer checkpoint is the default KFPO comparison below.
+independently.
 
-**Triple-BERT** first learns local utilities with a matching-based double-Q target,
+#### Triple-BERT
+
+Triple-BERT first learns local utilities with a matching-based double-Q target,
 squared L2-normalized keys, and map reconstruction and prediction. Fine-tuning
 transfers the encoders and adds a residual Actor-BERT and twin Critic-BERTs.
 Each order has six conditional keys from three service-delay levels and two
@@ -468,6 +523,26 @@ window indices for fine-tuning, each repeated twice per cycle. Use an empty
 and `eval_hours` when using a custom manifest. The default evaluation hours are
 09:00, 12:00 and 18:00. Each stage saves `triple_bert_best.pt` by mean validation
 reward and `triple_bert_final.pt` at the latest evaluation.
+
+**Assignment-Net initialization (B12).** Supply the standard 64-dimensional
+Assignment-Net checkpoint from IDDQN (four heads, six en-route orders).
+The local driver and order encoders, query and key projections and idle
+embedding come from Assignment-Net. The Triple-BERT pretraining checkpoint
+provides the map modules. Set `ASSIGNMENT_RUN` to the IDDQN output directory.
+
+```bash
+python -m triple_bert.train --stage finetune --run-dir triple_bert/runs/b12 \
+    --checkpoint triple_bert/runs/local/checkpoints/triple_bert_final.pt \
+    --assignment-checkpoint "${ASSIGNMENT_RUN}/checkpoints/iddqn_ep500.pt"
+```
+
+The `assignment_run` settings apply only with `--assignment-checkpoint`.
+They select 12 episodes, one CPU thread and validation every six episodes at
+08:00, 12:00 and 18:00 with environment seed 0.
+Training uses discrete conditional keys. Deployment interpolates the service
+and detour grid at half latent amplitude. The final checkpoint includes both
+the policy and its deployment settings. Use `--seed 1617`, `2718` or `3849`
+with separate run directories to compare training seeds.
 
 ## Step C — Test & compare on held-out windows
 
@@ -496,13 +571,15 @@ python -m benchmark.run_test \
     --windows 2 10
 ```
 
-To compare only the two new methods with a distance baseline, use the checkpoints from Step B.
+To compare the route variants and B12 with a distance baseline, use the final
+checkpoints from Step B. Window indices are zero-based in the selected split.
 
 ```bash
-python -m benchmark.run_test --seed 42 --windows 2 10 \
+python -m benchmark.run_test --seed 0 --windows 1 4 10 11 \
     --baselines nearest_distance \
-    --rl KFPO kfpo/runs/scorer/checkpoints/kfpo_stage1_final.pt \
-    --rl Triple-BERT triple_bert/runs/joint/checkpoints/triple_bert_final.pt
+    --rl OSPO kfpo/runs/ospo/checkpoints/kfpo_route_final.pt \
+    --rl KFPO kfpo/runs/random/checkpoints/kfpo_route_final.pt \
+    --rl Triple-BERT triple_bert/runs/b12/checkpoints/triple_bert_final.pt
 ```
 
 For the KFPO scale controller, use `kfpo/runs/scale/checkpoints/kfpo_final.pt`.

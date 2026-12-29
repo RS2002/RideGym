@@ -1,0 +1,28 @@
+{
+  "route": {
+    "decoder": "logit",
+    "k_strategy": "random",
+    "seed": 0,
+    "rounds": 6,
+    "train_windows": [1, 22, 28, 61, 58, 76],
+    "eval_hours": [8, 12, 18],
+    "eval_every": 6,
+    "stage1_lr": 0.005,
+    "stage2_lr": null,
+    "deploy_temperature": null
+  },
+  "benchmark": {
+    "network_kind": "nyc",
+    "nyc_graph_path": "data/nyc/manhattan.gpickle",
+    "nyc_splits_dir": "data/nyc/splits",
+    "nyc_split": "train",
+    "num_drivers": 1000,
+    "driver_capacity": 4,
+    "horizon": 60.0,
+    "dt": 1.0,
+    "order_timeout": 3.0,
+    "allow_idle": true,
+    "relocation_enabled": false,
+    "seed": 0
+  }
+}

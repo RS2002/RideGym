@@ -47,6 +47,8 @@ class Encoder:
     ``feature_config`` restores those scales rather than inferring test scales.
     """
 
+    sequence_schema = "planned_stops_untruncated"
+
     def __init__(self, bm, model_cfg, area, network=None, feature_config=None):
         self.bm = bm
         self.model_cfg = model_cfg
@@ -67,7 +69,7 @@ class Encoder:
             "grid_w": int(model_cfg.grid_w),
             "map_history": int(model_cfg.map_history),
             "map_vehicles_available_only": True,
-            "driver_sequence": "planned_stops_untruncated",
+            "driver_sequence": self.sequence_schema,
         }
         if feature_config is not None:
             supplied = dict(feature_config)
@@ -80,8 +82,8 @@ class Encoder:
                 if int(supplied[key]) != self._cfg[key]:
                     raise ValueError(f"checkpoint/model mismatch for {key}")
             self._cfg.update(supplied)
-        if self._cfg["driver_sequence"] != "planned_stops_untruncated":
-            raise ValueError("checkpoint does not use the planned-stops feature schema")
+        if self._cfg["driver_sequence"] != self.sequence_schema:
+            raise ValueError(f"Expected driver sequence schema {self.sequence_schema}")
         if self._cfg["map_vehicles_available_only"] is not True:
             raise ValueError("unsupported Triple-BERT map availability convention")
         self.area = tuple(float(x) for x in self._cfg["area"])
@@ -242,6 +244,30 @@ class Encoder:
             raise ValueError(f"unknown pickup distance metric {self.bm.pickup_distance_metric!r}")
         return gate
 
+    def _driver_inputs(self, observations, time, env):
+        n = len(observations)
+        driver_features = (
+            np.stack([self._driver(obs["self"], time) for obs in observations.values()])
+            if n
+            else np.empty((0, 10), np.float32)
+        )
+        # Resolve the current planner order against the public per-order details.
+        tasks = []
+        for did, obs in observations.items():
+            driver = obs["self"]
+            details = {o["order_id"]: o for o in driver["assigned_order_details"]}
+            tasks.append(
+                [dict(details[p.order_id], kind=p.kind) for p in env.drivers[did].task_points]
+            )
+        length = max([1] + [len(t) for t in tasks])
+        driver_seq = np.zeros((n, length, 7), dtype=np.float32)
+        driver_mask = np.zeros((n, length), dtype=bool)
+        for i, row in enumerate(tasks):
+            for j, task in enumerate(row):
+                driver_seq[i, j] = self._task_token(task)
+                driver_mask[i, j] = True
+        return driver_features, driver_seq, driver_mask
+
     def encode(self, observations, env, *, finetune):
         driver_ids = list(observations)
         n = len(driver_ids)
@@ -254,28 +280,10 @@ class Encoder:
         candidates = self._candidate_mask(pending)
         drivers = [observations[did]["self"] for did in driver_ids]
         m = len(pending)
-        driver_features = (
-            np.stack([self._driver(d, time) for d in drivers])
-            if n
-            else np.empty((0, 10), np.float32)
-        )
+        driver_features, driver_seq, driver_mask = self._driver_inputs(observations, time, env)
         order_features = (
             np.stack([self._order(o) for o in pending]) if m else np.empty((0, 7), np.float32)
         )
-        # Resolve the current planner order against the public per-order details.
-        tasks = []
-        for did, driver in zip(driver_ids, drivers):
-            details = {o["order_id"]: o for o in driver["assigned_order_details"]}
-            tasks.append(
-                [dict(details[p.order_id], kind=p.kind) for p in env.drivers[did].task_points]
-            )
-        length = max([1] + [len(t) for t in tasks])
-        driver_seq = np.zeros((n, length, 7), dtype=np.float32)
-        driver_mask = np.zeros((n, length), dtype=bool)
-        for i, row in enumerate(tasks):
-            for j, task in enumerate(row):
-                driver_seq[i, j] = self._task_token(task)
-                driver_mask[i, j] = True
         available = np.array([self._available(d) for d in drivers], dtype=bool)
         free = np.array([float(d["capacity"]) - float(d["committed_passengers"]) for d in drivers])
         party = np.array([float(o["num_passengers"]) for o in pending])
